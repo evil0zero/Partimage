@@ -29,3 +29,5 @@ POTFILES
 *.a
 *~
 
+/build/
+__pycache__/
