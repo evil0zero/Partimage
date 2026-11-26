@@ -30,13 +30,18 @@ struct Disk {
     bool read_only = false;
     bool running_os = false;
     std::vector<Partition> partitions;
-#ifdef __linux__
     std::uint64_t sequence = 0;
     bool removable = false;
     std::string device_id, busy, namespace_wwid, transport;
     std::uint64_t namespace_id = 0;
     fs::path backing_file;
+    bool has_device_identity() const {
+#ifdef __linux__
+        return sequence != 0;
+#else
+        return !device_id.empty();
 #endif
+    }
 };
 
 std::vector<Disk> discover_disks();
@@ -50,11 +55,15 @@ public:
     File& operator=(const File&) = delete;
     std::uint64_t size() const;
     void rewind();
+    void seek(std::uint64_t position);
     void read(Bytes data);
     void write(View data);
     void flush();
-#ifdef __linux__
     void refresh_partitions();
+#ifdef _WIN32
+    void* native_handle() const { return handle_; }
+#endif
+#ifdef __linux__
     int descriptor() const { return handle_; }
 #endif
 private:

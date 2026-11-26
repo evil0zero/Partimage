@@ -42,11 +42,11 @@ constexpr const char* operation_details[]{
 };
 
 oi::fs::path native_path(const QString& text) {
-    return oi::fs::path(text.toUtf8().toStdString());
+    return text.toStdU16String();
 }
 
 QString display_path(const oi::fs::path& path) {
-    return QString::fromStdString(path.native());
+    return QString::fromStdU16String(path.u16string());
 }
 
 struct Inventory {
@@ -168,7 +168,7 @@ int main(int argc, char** argv) {
             .arg(display_path(disk.path), QString::fromStdString(disk.bus.empty() ? "Unknown bus" : disk.bus),
                  QString::fromStdString(disk.serial.empty() ? "unavailable" : disk.serial)));
         detail->setText(detail->text() + QString(" · %1-byte logical sectors").arg(disk.sector));
-        if (disk.bus == "NVMe")
+        if (disk.bus == "NVMe" && disk.namespace_id)
             detail->setText(detail->text() + QString(" · NSID %1 · %2").arg(disk.namespace_id)
                 .arg(QString::fromStdString(disk.namespace_wwid)));
         for (const auto& part : disk.partitions) {
@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
             if (disk.bytes && disk.sector && !disk.path.empty()) {
                 const auto label = QString("%1 · %2 · %3").arg(path, model, state);
                 source_devices->addItem(label, static_cast<int>(index));
-                const bool eligible = !disk.read_only && !disk.running_os && disk.busy.empty() && disk.sequence;
+                const bool eligible = !disk.read_only && !disk.running_os && disk.busy.empty() && disk.has_device_identity();
                 if (eligible) target_devices->addItem(label, static_cast<int>(index));
             }
         }

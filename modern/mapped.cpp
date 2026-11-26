@@ -6,13 +6,51 @@
 #include <fcntl.h>
 #include <fstream>
 #include <memory>
+#ifdef _WIN32
+#include <QProcess>
+#include <QTemporaryDir>
+#include <windows.h>
+#else
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 extern char** environ;
+#endif
 namespace oi {
 namespace {
+#ifdef _WIN32
+class Temporary {
+    QTemporaryDir directory;
+public:
+    explicit Temporary(const fs::path& parent)
+        : directory(QString::fromStdWString((parent / L".partimage-XXXXXX").wstring())) {
+        if (!directory.isValid()) throw std::runtime_error("Creating temporary workspace failed");
+        path = directory.path().toStdWString();
+    }
+    fs::path path;
+};
+
+void worker(const char* action, const File& input, std::uint64_t size, unsigned sector,
+            const fs::path& output, bool grow = false, bool raw = false) {
+    std::wstring path(32768, 0);
+    auto length = GetModuleFileNameW(nullptr, path.data(), path.size());
+    if (!length || length >= path.size()) throw std::runtime_error("Cannot locate installed worker");
+    path.resize(length);
+    auto root = fs::path(path).parent_path();
+    QProcess proc;
+    proc.setProgram(QString::fromStdWString((root / L"runtime/python.exe").wstring()));
+    proc.setArguments({"-I", QString::fromStdWString((root / L"mapped/worker.py").wstring()),
+        action, QString("%1:%2:%3").arg(GetCurrentProcessId())
+            .arg(reinterpret_cast<quintptr>(input.native_handle())).arg(raw ? sector : 0),
+        QString::number(size), QString::number(sector), QString::fromStdWString(output.wstring()), grow ? "1" : "0"});
+    proc.start();
+    if (!proc.waitForStarted() || !proc.waitForFinished(-1))
+        throw std::runtime_error(proc.errorString().toStdString());
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode())
+        throw std::runtime_error(proc.readAllStandardError().right(8192).toStdString());
+}
+#else
 class Temporary {
 public:
     explicit Temporary(const fs::path& parent) {
@@ -28,7 +66,7 @@ public:
 };
 
 void worker(const char* action, const File& input, std::uint64_t size, unsigned sector,
-            const fs::path& output, bool grow = false) {
+            const fs::path& output, bool grow = false, [[maybe_unused]] bool raw = false) {
     const auto script = fs::read_symlink("/proc/self/exe").parent_path() / "mapped/worker.py";
     std::vector<std::string> args{"/usr/bin/python3", "-I", script.string(), action, "0",
         std::to_string(size), std::to_string(sector), output.string(), grow ? "1" : "0"};
@@ -67,14 +105,17 @@ void worker(const char* action, const File& input, std::uint64_t size, unsigned 
         throw std::runtime_error(message.empty() ? "Mapped archive worker failed" : message);
 }
 
+#endif
+
 void copy_ranges(const fs::path& ranges, File& src, File& dst, bool check) {
     std::ifstream list(ranges);
     std::vector<unsigned char> data(1U << 20), compared(data.size());
     std::uint64_t pos, len;
     while (list >> pos >> len) {
-        if (!len || pos >= src.size() || len > src.size()-pos ||
-            lseek(src.descriptor(), pos, SEEK_SET) < 0 || lseek(dst.descriptor(), pos, SEEK_SET) < 0)
+        if (!len || pos >= src.size() || len > src.size()-pos || pos >= dst.size() || len > dst.size()-pos)
             throw std::runtime_error("Invalid prepared range");
+        src.seek(pos);
+        dst.seek(pos);
         while (len) {
             auto n = static_cast<std::size_t>(std::min<std::uint64_t>(len,data.size()));
             src.read(Bytes(data).first(n));
@@ -98,16 +139,22 @@ bool is_mapped(const fs::path& path) {
 }
 
 std::string confirmation(const Disk& disk) {
+#ifdef _WIN32
+    return disk.path.string() + "@" + disk.device_id;
+#else
     return disk.path.string() + "@" + disk.device_id + "#" + std::to_string(disk.sequence) +
         (disk.bus == "NVMe" ? "/" + disk.namespace_wwid : "");
+#endif
 }
 
 void mapped_backup(const fs::path& source, const fs::path& archive, const Disk* disk, unsigned sector) {
     File input = disk ? File(*disk, false) : File(source);
     Output out(archive);
-    worker("capture", input, input.size(), disk ? disk->sector : sector, out.staging());
+    worker("capture", input, input.size(), disk ? disk->sector : sector, out.staging(), false, disk != nullptr);
+#ifndef _WIN32
     File verified(out.staging());
     verified.flush();
+#endif
     out.publish();
 }
 

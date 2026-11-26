@@ -4,6 +4,8 @@ import os
 import re
 import struct
 import subprocess
+import tempfile
+import io
 from pathlib import Path
 
 from dissect.ntfs import NTFS
@@ -15,9 +17,22 @@ from layout import read_at, require, u32
 CHUNK = 1024 * 1024
 
 
+def wim_tool():
+    if os.name == "nt":
+        from windows import WIM
+        return WIM
+    return "wimlib-imagex"
+
+
 def command(args, **kwargs):
-    return subprocess.run(args, check=True, env={**os.environ, "LC_ALL": "C.UTF-8", "TZ": "UTC"},
-                          **kwargs)
+    if args[0] == "wimlib-imagex":
+        args = [wim_tool(), *args[1:]]
+    env = {**os.environ, "LC_ALL": "C.UTF-8", "TZ": "UTC"}
+    if os.name == "nt" and kwargs.get("stdout") == subprocess.DEVNULL:
+        with tempfile.TemporaryFile() as log:
+            kwargs["stdout"] = log
+            return subprocess.run(args, check=True, env=env, **kwargs)
+    return subprocess.run(args, check=True, env=env, **kwargs)
 
 
 def transfer(source, target, src, dst, length, check=False):
@@ -133,7 +148,12 @@ def fat_ranges(stream, offset, size, sector):
             run = None
 
 
-def wim_capture(partition, wim):
+def wim_capture(partition, wim, sector=512):
+    if os.name == "nt":
+        from windows import volume_operation
+        require(sector == 512, "Windows NTFS staging requires 512-byte logical sectors")
+        volume_operation("capture", partition, wim)
+        return
     command(["wimlib-imagex","capture",partition,wim,"Partition","--compress=none",
              "--check","--config=/dev/null","--strict-acls","--norpfix"], stdout=subprocess.DEVNULL)
 
@@ -142,9 +162,13 @@ def catalog(wim):
     """Digest logical directory metadata and stream hashes, excluding WIM storage offsets."""
     digest = hashlib.sha256()
     skip = (b"Compressed size ", b"Offset in WIM ", b"Part Number ", b"Reference Count ", b"Flags ")
-    with subprocess.Popen(["wimlib-imagex","dir",wim,"1","--detailed"], stdout=subprocess.PIPE,
+    with subprocess.Popen([wim_tool(),"dir",wim,"1","--detailed"], stdout=subprocess.PIPE,
                           env={**os.environ,"LC_ALL":"C.UTF-8","TZ":"UTC"}) as proc:
-        for line in proc.stdout:
+        if proc.stdout.peek(2).startswith(b"\xff\xfe"):
+            lines = (line.encode("utf-8") for line in io.TextIOWrapper(proc.stdout, encoding="utf-16"))
+        else:
+            lines = proc.stdout
+        for line in lines:
             if not line.startswith(skip):
                 digest.update(line)
         require(proc.wait() == 0, "Could not inspect WIM directory")
@@ -158,13 +182,21 @@ def apply_ntfs(wim, part, size, start, sector, meta):
     require(type(cluster) is int and sector <= cluster <= 65536 and cluster & (cluster-1) == 0
             and type(serial) is int and 0 <= serial < 2**64 and isinstance(label,str)
             and len(label.encode("utf-16le")) <= 64, "Invalid NTFS metadata")
-    command(["mkntfs","-Q","-F","-s",str(sector),"-c",str(cluster),"-p",str(start//sector),
-             "-H","255","-S","63","-L",label,part], stdout=subprocess.DEVNULL)
-    command(["wimlib-imagex","apply",wim,"1",part,"--strict-acls","--norpfix","--check"],
-            stdout=subprocess.DEVNULL)
+    if os.name == "nt":
+        from windows import volume_operation
+        require(sector == 512, "Windows NTFS staging requires 512-byte logical sectors")
+        volume_operation("apply", part, wim, cluster, label)
+    else:
+        command(["mkntfs","-Q","-F","-s",str(sector),"-c",str(cluster),"-p",str(start//sector),
+                 "-H","255","-S","63","-L",label,part], stdout=subprocess.DEVNULL)
+        command(["wimlib-imagex","apply",wim,"1",part,"--strict-acls","--norpfix","--check"],
+                stdout=subprocess.DEVNULL)
     # mkntfs generates a new volume serial. Preserve the source identity in both VBRs.
     with part.open("r+b") as out:
         for off in (0,size-sector):
+            if os.name == "nt":
+                out.seek(off+28)
+                out.write(struct.pack("<I", (start//sector) & 0xffffffff))
             out.seek(off+72)
             out.write(struct.pack("<Q",serial))
     replay = Path(str(part)+".readback.wim")

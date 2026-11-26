@@ -8,11 +8,20 @@
 #include <stdexcept>
 #include <system_error>
 #ifdef _WIN32
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <cfgmgr32.h>
 #include <initguid.h>
 #include <winioctl.h>
+#ifndef IOCTL_DISK_GET_DISK_ATTRIBUTES
+// Win32 disk attributes ABI missing from some MinGW-w64 SDKs.
+#define IOCTL_DISK_GET_DISK_ATTRIBUTES CTL_CODE(IOCTL_DISK_BASE, 0x003c, METHOD_BUFFERED, FILE_ANY_ACCESS)
+constexpr DWORD64 DISK_ATTRIBUTE_OFFLINE = 1, DISK_ATTRIBUTE_READ_ONLY = 2;
+struct GET_DISK_ATTRIBUTES { DWORD Version, Reserved1; DWORD64 Attributes; };
+static_assert(sizeof(GET_DISK_ATTRIBUTES) == 16);
+#endif
 #else
 #include <cerrno>
 #include <fcntl.h>
@@ -67,6 +76,14 @@ Disk probe(HANDLE handle, const fs::path& interface_path) {
         number.DeviceType == FILE_DEVICE_DISK && number.DeviceNumber != MAXDWORD)
         disk.path = LR"(\\.\PhysicalDrive)" + std::to_wstring(number.DeviceNumber);
 
+    STORAGE_DEVICE_NUMBER_EX instance{};
+    if (query(handle, IOCTL_STORAGE_GET_DEVICE_NUMBER_EX, instance) &&
+        instance.DeviceNumber == number.DeviceNumber && instance.DeviceGuid != GUID{}) {
+        wchar_t guid[40]{};
+        if (StringFromGUID2(instance.DeviceGuid, guid, 40))
+            disk.device_id.assign(guid, guid + std::wcslen(guid));
+    }
+
     GET_DISK_ATTRIBUTES attributes{};
     disk.attributes_known = disk_attributes(handle, attributes);
     disk.offline = (attributes.Attributes & DISK_ATTRIBUTE_OFFLINE) != 0;
@@ -101,6 +118,7 @@ Disk probe(HANDLE handle, const fs::path& interface_path) {
             const auto* end = static_cast<const char*>(std::memchr(first, 0, count - offset));
             return end ? std::string(first, end) : std::string{};
         };
+        disk.removable = info.RemovableMedia;
         disk.model = field(info.ProductIdOffset);
         disk.serial = field(info.SerialNumberOffset);
         switch (info.BusType) {
@@ -223,6 +241,8 @@ std::vector<Disk> discover_disks() {
             continue;
         }
         auto disk = probe(handle.get(), path);
+        if (disk.device_id.empty()) disk.busy = "Device identity unavailable";
+        if (!disk.offline || !disk.attributes_known) disk.busy = "Offline disk required";
         read_layout(handle.get(), disk);
         disks.push_back(std::move(disk));
     }
@@ -246,7 +266,7 @@ File::File(const Disk& disk, bool write) {
     if (handle_ == INVALID_HANDLE_VALUE) fail("Opening physical disk (administrator privileges required)");
     try {
         const auto actual = probe(handle_, disk.interface_path);
-        if (actual.path != disk.path || actual.serial != disk.serial || actual.model != disk.model ||
+        if (actual.device_id.empty() || actual.device_id != disk.device_id || actual.path != disk.path || actual.serial != disk.serial || actual.model != disk.model ||
             actual.bytes != disk.bytes || actual.sector != disk.sector)
             throw std::runtime_error("Disk identity or geometry changed. Refresh and select it again.");
         GET_DISK_ATTRIBUTES attributes{};
@@ -254,61 +274,8 @@ File::File(const Disk& disk, bool write) {
             throw std::runtime_error("Cannot establish disk access state");
         if (write && (attributes.Attributes & DISK_ATTRIBUTE_READ_ONLY))
             throw std::runtime_error("The physical disk is read-only");
-        if (!(attributes.Attributes & DISK_ATTRIBUTE_OFFLINE)) {
-            STORAGE_DEVICE_NUMBER disk_number{};
-            if (!query(handle_, IOCTL_STORAGE_GET_DEVICE_NUMBER, disk_number))
-                throw std::runtime_error("Cannot identify physical disk");
-            wchar_t volume_name[MAX_PATH]{};
-            HANDLE search = FindFirstVolumeW(volume_name, MAX_PATH);
-            if (search == INVALID_HANDLE_VALUE) fail("Enumerating volumes for exclusive access");
-            try {
-                do {
-                    std::wstring name(volume_name);
-                    if (!name.empty() && name.back() == L'\\') name.pop_back();
-                    std::unique_ptr<void, decltype(&CloseHandle)> volume(
-                        CreateFileW(name.c_str(), 0, disk_share, nullptr, OPEN_EXISTING, 0, nullptr),
-                        CloseHandle);
-                    if (volume.get() == INVALID_HANDLE_VALUE) {
-                        volume.release();
-                        fail("Inspecting volume ownership");
-                    }
-                    alignas(VOLUME_DISK_EXTENTS) std::array<unsigned char, 65536> buffer{};
-                    DWORD count = 0;
-                    if (!DeviceIoControl(volume.get(), IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-                            nullptr, 0, buffer.data(), static_cast<DWORD>(buffer.size()), &count, nullptr))
-                        fail("Resolving volume disk extents");
-                    const auto* extents = reinterpret_cast<const VOLUME_DISK_EXTENTS*>(buffer.data());
-                    if (count < offsetof(VOLUME_DISK_EXTENTS, Extents) ||
-                        extents->NumberOfDiskExtents >
-                            (count - offsetof(VOLUME_DISK_EXTENTS, Extents)) / sizeof(DISK_EXTENT))
-                        throw std::runtime_error("Invalid volume disk extents");
-                    bool belongs = false;
-                    for (DWORD index = 0; index < extents->NumberOfDiskExtents; ++index)
-                        belongs |= extents->Extents[index].DiskNumber == disk_number.DeviceNumber;
-                    if (!belongs) continue;
-                    if (extents->NumberOfDiskExtents != 1)
-                        throw std::runtime_error("Multi-extent volumes require offline recovery");
-                    volume.reset(CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE,
-                        disk_share, nullptr, OPEN_EXISTING, 0, nullptr));
-                    if (volume.get() == INVALID_HANDLE_VALUE) {
-                        volume.release();
-                        fail("Opening volume for exclusive access");
-                    }
-                    if (!DeviceIoControl(volume.get(), FSCTL_LOCK_VOLUME, nullptr, 0,
-                            nullptr, 0, &count, nullptr))
-                        fail("Locking volume; close applications using this disk and try again");
-                    locked_volumes_.push_back(volume.release());
-                    if (write && !DeviceIoControl(locked_volumes_.back(), FSCTL_DISMOUNT_VOLUME,
-                            nullptr, 0, nullptr, 0, &count, nullptr))
-                        fail("Dismounting locked destination volume");
-                } while (FindNextVolumeW(search, volume_name, MAX_PATH));
-                if (GetLastError() != ERROR_NO_MORE_FILES) fail("Enumerating remaining volumes");
-            } catch (...) {
-                FindVolumeClose(search);
-                throw;
-            }
-            FindVolumeClose(search);
-        }
+        if (!(attributes.Attributes & DISK_ATTRIBUTE_OFFLINE))
+            throw std::runtime_error("Only offline physical disks are supported");
         disk_buffer_ = VirtualAlloc(nullptr, transfer_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (!disk_buffer_) fail("Allocating aligned disk I/O buffer");
         disk_size_ = actual.bytes;
@@ -384,11 +351,21 @@ std::uint64_t File::size() const {
     return result.st_size;
 #endif
 }
-void File::rewind() {
 #ifdef _WIN32
-    if (!SetFilePointerEx(handle_, LARGE_INTEGER{}, nullptr, FILE_BEGIN)) fail("Seeking file");
+void File::refresh_partitions() {
+    DWORD returned{};
+    if (!DeviceIoControl(handle_, IOCTL_DISK_UPDATE_PROPERTIES, nullptr, 0, nullptr, 0, &returned, nullptr))
+        fail("Refreshing destination partition table");
+}
+#endif
+void File::rewind() { seek(0); }
+void File::seek(std::uint64_t position) {
+#ifdef _WIN32
+    LARGE_INTEGER offset{};
+    offset.QuadPart = position;
+    if (!SetFilePointerEx(handle_, offset, nullptr, FILE_BEGIN)) fail("Seeking file");
 #else
-    if (lseek(handle_, 0, SEEK_SET) < 0) fail("Seeking file");
+    if (lseek(handle_, position, SEEK_SET) < 0) fail("Seeking file");
 #endif
 }
 void File::read(Bytes data) {

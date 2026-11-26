@@ -18,6 +18,15 @@ from volumes import (CHUNK, apply_ntfs, command, fat_ranges, ntfs_info, ntfs_ran
                      screen_ntfs, transfer, wim_capture)
 
 
+def check_fat(part, sector):
+    if os.name == "nt":
+        from windows import volume_operation
+        require(sector == 512, "Windows FAT staging requires 512-byte logical sectors")
+        volume_operation("fat", part)
+    else:
+        command(["fsck.fat","-n",part],stdout=subprocess.DEVNULL)
+
+
 def digest(path):
     with path.open("rb") as src:
         return hashlib.file_digest(src, "sha256").hexdigest()
@@ -80,10 +89,10 @@ def capture(source, size, sector, target, scratch):
                     transfer(source,staged,start+pos,pos,n)
             payload = scratch / member(i,kind)
             if kind == "ntfs":
-                wim_capture(part,payload)
+                wim_capture(part,payload,sector)
                 part.unlink()
             else:
-                command(["fsck.fat","-n",part],stdout=subprocess.DEVNULL)
+                check_fat(part, sector)
                 part.rename(payload)
             data["sha256"] = digest(payload)
             with arc.open(payload.name,"w",force_zip64=True) as raw:
@@ -136,7 +145,7 @@ def unpack(archive, scratch):
             if kind == "ntfs":
                 command(["wimlib-imagex","verify",payload],stdout=subprocess.DEVNULL)
             else:
-                command(["fsck.fat","-n",payload],stdout=subprocess.DEVNULL)
+                check_fat(payload, layout.sector)
         require(sorted(arc.namelist()) == sorted(names), "Unexpected or duplicate archive entry")
     return layout,volumes
 
@@ -191,7 +200,12 @@ def main():
     action, fd, total, sector, outfile, grow = sys.argv[1:]
     output = Path(outfile)
     tmp = output.parent if action != "verify" else None
-    with os.fdopen(int(fd),"rb",closefd=False) as source, tempfile.TemporaryDirectory(dir=tmp) as tmp:
+    if os.name == "nt":
+        from windows import pinned_input
+        pinned = pinned_input(fd, int(total))
+    else:
+        pinned = os.fdopen(int(fd),"rb",closefd=False)
+    with pinned as source, tempfile.TemporaryDirectory(dir=tmp) as tmp:
         scratch = Path(tmp)
         if action == "capture":
             capture(source,int(total),int(sector),output,scratch)
