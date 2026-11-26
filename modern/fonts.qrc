@@ -1,0 +1,7 @@
+<RCC>
+  <qresource prefix="/partimage">
+    <file>fonts/DejaVuSans.ttf</file>
+    <file>fonts/DejaVuSans-Bold.ttf</file>
+    <file>fonts/LICENSE</file>
+  </qresource>
+</RCC>

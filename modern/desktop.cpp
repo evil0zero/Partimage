@@ -4,6 +4,8 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QFileDialog>
+#include <QFontDatabase>
+#include <QFontMetrics>
 #include <QFormLayout>
 #include <QFutureWatcher>
 #include <QGridLayout>
@@ -65,6 +67,24 @@ struct Result {
 
 int main(int argc, char** argv) {
     QApplication application(argc, argv);
+    const int regular = QFontDatabase::addApplicationFont(":/partimage/fonts/DejaVuSans.ttf");
+    const int bold = QFontDatabase::addApplicationFont(":/partimage/fonts/DejaVuSans-Bold.ttf");
+    const auto families = QFontDatabase::applicationFontFamilies(regular);
+    if (families.isEmpty() || bold < 0) {
+        qCritical("Could not load the embedded Partimage interface fonts.");
+        return 1;
+    }
+    QFont font = application.font();
+    font.setFamily(families.first());
+    application.setFont(font);
+#ifdef PARTIMAGE_CAPTURE_TEST
+    for (const auto weight : {QFont::Normal, QFont::Bold}) {
+        font.setWeight(weight);
+        const QFontMetrics metrics(font);
+        for (const auto ch : QStringLiteral("BackupRestore0123456789"))
+            if (!metrics.inFont(ch)) return 6;
+    }
+#endif
     QSettings settings("Partimage", "Partimage");
 #ifdef PARTIMAGE_CAPTURE_TEST
     if (argc != 2 && argc != 4) return 2;
